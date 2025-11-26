@@ -505,6 +505,169 @@ app.get("/api/disaster-recovery/status", async (req, res) => {
   });
 });
 
+// Clear and restart failed tasks from the latest DAG run
+app.post(
+  "/api/disaster-recovery/restart-from-failure/:dag_id",
+  async (req, res) => {
+    const { dag_id } = req.params;
+    const { include_downstream = true, task_ids = null } = req.body || {};
+    const clients = getTargetClients(req);
+
+    if (clients.length === 0) {
+      return res
+        .status(400)
+        .json({ error: "No valid clients specified or all clients disabled" });
+    }
+
+    try {
+      const clientPromises = clients.map(async (client) => {
+        try {
+          // Step 1: Get the latest DAG run
+          const runsResponse = await callMultipleClients(
+            [client],
+            `/dags/${dag_id}/dagRuns?order_by=-execution_date&limit=1`
+          );
+
+          if (
+            !runsResponse[0].success ||
+            !runsResponse[0].data.dag_runs?.length
+          ) {
+            return {
+              client_id: client.client_id,
+              client_name: client.client_name,
+              success: false,
+              error: "No DAG runs found",
+            };
+          }
+
+          const latestRun = runsResponse[0].data.dag_runs[0];
+          const dag_run_id = latestRun.dag_run_id;
+          const run_state = latestRun.state;
+
+          // Step 2: Get task instances for this run
+          const tasksResponse = await callMultipleClients(
+            [client],
+            `/dags/${dag_id}/dagRuns/${dag_run_id}/taskInstances`
+          );
+
+          if (!tasksResponse[0].success) {
+            return {
+              client_id: client.client_id,
+              client_name: client.client_name,
+              success: false,
+              error: "Failed to fetch task instances",
+            };
+          }
+
+          const tasks = tasksResponse[0].data.task_instances;
+
+          // Step 3: Identify failed tasks
+          const failedTasks = tasks
+            .filter((t) => t.state === "failed")
+            .map((t) => t.task_id);
+
+          if (failedTasks.length === 0) {
+            return {
+              client_id: client.client_id,
+              client_name: client.client_name,
+              success: true,
+              message: "No failed tasks found",
+              dag_run_id: dag_run_id,
+              run_state: run_state,
+              failed_tasks: [],
+            };
+          }
+
+          // Step 4: Clear failed tasks (and optionally downstream)
+          const tasksToClear = task_ids || failedTasks;
+          const clearPayload = {
+            dry_run: false,
+            task_ids: tasksToClear,
+            dag_run_id: dag_run_id,
+            include_downstream: include_downstream,
+            include_upstream: false,
+            reset_dag_runs: false,
+            only_failed: false,
+          };
+
+          const clearResponse = await callMultipleClients(
+            [client],
+            `/dags/${dag_id}/clearTaskInstances`,
+            "POST",
+            clearPayload
+          );
+
+          if (!clearResponse[0].success) {
+            return {
+              client_id: client.client_id,
+              client_name: client.client_name,
+              success: false,
+              error: "Failed to clear task instances",
+              failed_tasks: failedTasks,
+            };
+          }
+
+          const clearedTasks = clearResponse[0].data.task_instances || [];
+
+          // Step 5: Update DAG run state to "queued" to resume execution
+          const updateStatePayload = {
+            state: "queued",
+          };
+
+          const updateStateResponse = await callMultipleClients(
+            [client],
+            `/dags/${dag_id}/dagRuns/${dag_run_id}`,
+            "PATCH",
+            updateStatePayload
+          );
+
+          const resumeSuccess = updateStateResponse[0].success;
+          const newState = resumeSuccess
+            ? updateStateResponse[0].data.state
+            : run_state;
+
+          return {
+            client_id: client.client_id,
+            client_name: client.client_name,
+            success: true,
+            dag_run_id: dag_run_id,
+            previous_state: run_state,
+            new_state: newState,
+            resumed: resumeSuccess,
+            failed_tasks: failedTasks,
+            cleared_tasks: clearedTasks.map((t) => t.task_id),
+            message: `Cleared ${clearedTasks.length} task(s) and ${
+              resumeSuccess ? "resumed" : "attempted to resume"
+            } DAG run`,
+          };
+        } catch (error) {
+          return {
+            client_id: client.client_id,
+            client_name: client.client_name,
+            success: false,
+            error: error.message,
+          };
+        }
+      });
+
+      const results = await Promise.all(clientPromises);
+      const aggregated = aggregateResults(results);
+
+      res.json({
+        message: `Restart from failure operation completed for DAG ${dag_id}`,
+        action: "restart_from_failure",
+        timestamp: new Date().toISOString(),
+        ...aggregated,
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: "Failed to restart from failure",
+        message: error.message,
+      });
+    }
+  }
+);
+
 // Start the server
 app.listen(PORT, () => {
   const clients = getAllClients();

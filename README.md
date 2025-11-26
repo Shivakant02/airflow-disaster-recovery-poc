@@ -8,7 +8,9 @@ This project provides a comprehensive multi-client disaster recovery API system 
 - ✅ Pause/Resume DAGs across multiple clients
 - ✅ Trigger DAG runs (Run immediately or Rerun with specific date)
 - ✅ Clear and rerun failed tasks
+- ✅ 🆕 **Restart from Failure** - Automatically resume failed DAG runs from the point of failure
 - ✅ Get DAG and task status from multiple environments
+- ✅ 🆕 **Get DAGs with Latest Execution State** - Optimized endpoint fetching DAG status with latest run state (only 2 API calls per client)
 - ✅ View task logs
 - ✅ Bulk operations (pause/unpause all DAGs)
 - ✅ Disaster recovery dashboard with multi-client aggregation
@@ -19,9 +21,11 @@ This project provides a comprehensive multi-client disaster recovery API system 
 ## Architecture
 
 This setup includes:
-- **Client1 (Production)**: Airflow on port 8080 with 2 DAGs (4 tasks each)
-- **Client3 (Development)**: Airflow on port 8082 with 2 DAGs (4 tasks each)
+
+- **Client1 (Production)**: Airflow on port 8080 with 3 DAGs (including test failure DAG)
+- **Client3 (Development)**: Airflow on port 8082 with 2 DAGs
 - **Multi-Client API**: Node.js/Express server on port 3001
+- **Automated Scripts**: start.sh, stop.sh, restart.sh for easy management
 
 ## Prerequisites
 
@@ -42,6 +46,7 @@ npm install
 ```
 
 This automated script will:
+
 1. Create all necessary directories
 2. Set proper permissions
 3. Start Client1 (Production Airflow on port 8080)
@@ -55,6 +60,18 @@ This automated script will:
 ```bash
 ./stop.sh
 ```
+
+### Restart All Services
+
+```bash
+./restart.sh
+```
+
+This script will:
+
+1. Stop all services (API + both Airflow clients)
+2. Start them back up with health checks
+3. Verify everything is running properly
 
 ### Manual Setup (Alternative)
 
@@ -97,28 +114,41 @@ The first time you start, wait 2-3 minutes for Airflow instances to initialize t
 Two production disaster recovery DAGs:
 
 **1. disaster_recovery_dag_1**
+
 - **Schedule**: Hourly (@hourly)
 - **Tasks**: `start` → `process_data_batch_1` → `process_data_batch_2` → `end`
 - **Task Duration**: Each task runs 5-10 seconds (random)
 - **Tags**: disaster-recovery, hourly, critical
 
 **2. disaster_recovery_dag_2**
+
 - **Schedule**: Hourly (@hourly)
 - **Tasks**: `start` → `create_backup` → `validate_backup` → `end`
 - **Task Duration**: Each task runs 5-10 seconds (random)
 - **Tags**: disaster-recovery, hourly, backup
+
+**3. disaster_recovery_dag_3** 🆕
+
+- **Schedule**: Manual trigger only (for testing failure scenarios)
+- **Tasks**: `start_task` → `process_data_batch_1` → `process_data_batch_2_fail` → [`process_data_batch_3`, `process_data_batch_4`]
+- **Task Duration**: Each task runs 5-10 seconds (random)
+- **Behavior**: Task 2 intentionally fails, tasks 3 and 4 are skipped due to upstream failure
+- **Purpose**: Test DAG for demonstrating failure scenarios and restart-from-failure functionality
+- **Tags**: disaster-recovery, test-failure, metadata
 
 ### Client3 (Development) - Port 8082
 
 Two development testing DAGs:
 
 **1. dev_testing_pipeline_dag_1**
+
 - **Schedule**: Hourly (@hourly)
 - **Tasks**: `start` → `dev_testing_task` → `dev_integration_task` → `end`
 - **Task Duration**: Each task runs 5-10 seconds (random)
 - **Tags**: client3, development, testing
 
 **2. dev_testing_pipeline_dag_2**
+
 - **Schedule**: Hourly (@hourly)
 - **Tasks**: `start` → `dev_build_task` → `dev_deploy_task` → `end`
 - **Task Duration**: Each task runs 5-10 seconds (random)
@@ -184,6 +214,60 @@ GET /api/dags?clients=client1,client3
 # Example: Get DAGs from both clients
 curl "http://localhost:3001/api/dags?clients=client1,client3"
 ```
+
+#### 🆕 Get DAGs with Latest Execution State (Optimized)
+
+**NEW**: Get all DAGs with their latest run state in a single optimized call. This endpoint makes only **2 API calls per client** instead of 1+N calls, making it highly efficient for 100s of DAGs.
+
+```bash
+GET /api/disaster-recovery/dags-with-latest-state?clients=client1,client3
+```
+
+Returns DAGs with additional `latest_run` field containing:
+
+- `dag_run_id`: ID of the most recent run
+- `state`: Current state (success/failed/running/queued)
+- `execution_date`: When the run was executed
+- `start_date`: When the run started
+- `end_date`: When the run completed (null if still running)
+- `logical_date`: Logical date of the run
+- `run_type`: Type (scheduled/manual)
+
+**Example**:
+
+```bash
+curl "http://localhost:3001/api/disaster-recovery/dags-with-latest-state?clients=client1"
+```
+
+**Response**:
+
+```json
+{
+  "total_clients": 1,
+  "successful_clients": 1,
+  "results": [
+    {
+      "client_id": "client1",
+      "dags": [
+        {
+          "dag_id": "disaster_recovery_dag_1",
+          "is_paused": false,
+          "is_active": true,
+          "latest_run": {
+            "dag_run_id": "scheduled__2025-11-20T08:00:00+00:00",
+            "state": "success",
+            "execution_date": "2025-11-20T08:00:00+00:00",
+            "start_date": "2025-11-20T08:00:00.904715+00:00",
+            "end_date": "2025-11-20T08:00:19.154590+00:00"
+          }
+        }
+      ]
+    }
+  ]
+}
+```
+
+**Performance**: For 100 DAGs, this endpoint makes only 2 API calls instead of 101! 🚀
 
 #### Get Specific DAG
 
@@ -297,6 +381,87 @@ curl -X POST http://localhost:3000/api/disaster-recovery/clear/disaster_recovery
   -H "Content-Type: application/json" \
   -d '{"only_failed": true}'
 ```
+
+#### 🆕 Restart from Failure (Latest Run) - Auto-Resume
+
+**NEW**: Automatically restart the latest DAG run from the point of failure. This endpoint:
+
+1. Fetches the latest DAG run
+2. Identifies all failed tasks
+3. Clears failed tasks (and optionally downstream tasks)
+4. Resumes the DAG run execution automatically
+
+```bash
+POST /api/disaster-recovery/restart-from-failure/:dag_id?clients=client1,client3
+Content-Type: application/json
+
+{
+  "include_downstream": true,
+  "task_ids": null  // Optional: specify tasks to clear, defaults to all failed tasks
+}
+```
+
+**Parameters**:
+
+- `include_downstream`: (boolean, default: true) - Also clear and re-run downstream tasks
+- `task_ids`: (array, optional) - Manually specify which tasks to clear, defaults to all failed tasks
+
+Examples:
+
+```bash
+# Restart from failure with downstream tasks (recommended)
+curl -X POST "http://localhost:3001/api/disaster-recovery/restart-from-failure/disaster_recovery_dag_3?clients=client1" \
+  -H "Content-Type: application/json" \
+  -d '{"include_downstream": true}'
+
+# Restart only failed tasks (no downstream)
+curl -X POST "http://localhost:3001/api/disaster-recovery/restart-from-failure/disaster_recovery_dag_1?clients=client1" \
+  -H "Content-Type: application/json" \
+  -d '{"include_downstream": false}'
+
+# Restart specific tasks manually
+curl -X POST "http://localhost:3001/api/disaster-recovery/restart-from-failure/disaster_recovery_dag_2?clients=client1" \
+  -H "Content-Type: application/json" \
+  -d '{"task_ids": ["process_data_batch_2", "process_data_batch_3"], "include_downstream": true}'
+
+# Multi-client restart
+curl -X POST "http://localhost:3001/api/disaster-recovery/restart-from-failure/disaster_recovery_dag_1?clients=client1,client3" \
+  -H "Content-Type: application/json" \
+  -d '{"include_downstream": true}'
+```
+
+**Response**:
+
+```json
+{
+  "message": "Restart from failure operation completed for DAG disaster_recovery_dag_3",
+  "action": "restart_from_failure",
+  "timestamp": "2025-11-26T07:46:03.380Z",
+  "total_clients": 1,
+  "successful_clients": 1,
+  "failed_clients": 0,
+  "results": [
+    {
+      "client_id": "client1",
+      "client_name": "Production Airflow",
+      "success": true,
+      "dag_run_id": "manual__2025-11-26T07:45:05.126358+00:00",
+      "previous_state": "failed",
+      "new_state": "queued",
+      "resumed": true,
+      "failed_tasks": ["process_data_batch_2_fail"],
+      "cleared_tasks": [
+        "process_data_batch_2_fail",
+        "process_data_batch_3",
+        "process_data_batch_4"
+      ],
+      "message": "Cleared 3 task(s) and resumed DAG run"
+    }
+  ]
+}
+```
+
+**Use Case**: Perfect for handling intermittent failures without re-running the entire pipeline. Tasks that already succeeded won't be re-executed.
 
 ### Task Management
 
@@ -439,8 +604,9 @@ curl -X POST "http://localhost:3001/api/disaster-recovery/unpause/disaster_recov
 ### start.sh
 
 One-command setup that:
+
 - Creates all necessary directories
-- Sets proper permissions  
+- Sets proper permissions
 - Starts both Airflow instances (Client1 and Client3)
 - Starts the Multi-Client API server
 - Waits for all services to be healthy
@@ -453,6 +619,7 @@ One-command setup that:
 ### stop.sh
 
 Cleanly stops all services:
+
 - Stops the Multi-Client API server
 - Stops Client1 (Production Airflow)
 - Stops Client3 (Development Airflow)
